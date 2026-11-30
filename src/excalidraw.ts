@@ -1,4 +1,4 @@
-import { ItemView, TFile, View } from "obsidian";
+import type { ItemView, TFile, View } from "obsidian";
 
 // Minimal typings for the parts of the Excalidraw plugin this plugin touches.
 
@@ -133,7 +133,10 @@ export class SceneTx {
   private readonly dirty = new Set<string>();
   private readonly added: string[] = [];
 
-  constructor(readonly view: ExcalidrawView) {
+  readonly view: ExcalidrawView;
+
+  constructor(view: ExcalidrawView) {
+    this.view = view;
     this.api = view.excalidrawAPI!;
     const els = this.api.getSceneElementsIncludingDeleted();
     this.order = els.map((e) => e.id);
@@ -157,15 +160,24 @@ export class SceneTx {
   }
 
   add(el: El) {
+    if (this.order.includes(el.id)) return this.insert([el], this.order.length);
     this.cur.set(el.id, el);
     this.added.push(el.id);
   }
 
-  /** Adds elements at the given z-order position instead of on top. */
+  /**
+   * Adds elements at the given z-order position instead of on top. One already in the scene, as deleted, moves there,
+   * at a version past its own.
+   */
   insert(els: El[], index: number) {
     for (const el of els) {
-      this.cur.set(el.id, el);
+      const was = this.cur.get(el.id);
+      this.cur.set(el.id, was ? { ...el, version: Math.max(el.version ?? 0, was.version ?? 0) } : el);
       this.dirty.add(el.id); // counts as a change on its own
+      const i = this.order.indexOf(el.id);
+      if (i < 0) continue;
+      this.order.splice(i, 1);
+      if (i < index) index--;
     }
     this.order.splice(index, 0, ...els.map((e) => e.id));
   }
@@ -187,7 +199,14 @@ export class SceneTx {
   private addNextTo(el: El, id: string, after: 0 | 1) {
     const i = this.order.indexOf(id);
     if (i >= 0) return this.insert([el], i + after);
-    this.cur.set(el.id, el);
+    // In the scene, as deleted: among the added from now on, at a version past its own.
+    const k = this.order.indexOf(el.id);
+    const was = k >= 0 ? this.cur.get(el.id) : undefined;
+    if (was) {
+      this.order.splice(k, 1);
+      this.dirty.add(el.id);
+    }
+    this.cur.set(el.id, was ? { ...el, version: Math.max(el.version ?? 0, was.version ?? 0) } : el);
     const j = this.added.indexOf(id);
     this.added.splice(j < 0 ? this.added.length : j + after, 0, el.id);
   }

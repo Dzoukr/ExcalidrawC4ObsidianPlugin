@@ -1,8 +1,12 @@
-import { AppState, El, ExcalidrawAutomate, ExcalidrawView, SceneTx, nextVersion } from "./excalidraw";
-import { ghostSource, ghostsFor } from "./ghosts";
-import { LayerGroups } from "./groups";
-import { DiagramId, Scene, boxBindings, endsOf, guarded, markPatches } from "./layers";
-import { C4Store, CONTEXT, KEY, Pins, Vec, ViewKind, bounds, elementData, isGhost, partOf, relationshipData, storeData } from "./model";
+// With their extensions, for the tests running in Node.
+import { SceneTx, nextVersion } from "./excalidraw.ts";
+import type { AppState, El, ExcalidrawAutomate, ExcalidrawView } from "./excalidraw.ts";
+import { ghostSource, ghostsFor } from "./ghosts.ts";
+import { LayerGroups } from "./groups.ts";
+import { Scene, boxBindings, endsOf, guarded, markPatches } from "./layers.ts";
+import type { DiagramId } from "./layers.ts";
+import { CONTEXT, KEY, bounds, elementData, isGhost, partOf, relationshipData, storeData } from "./model.ts";
+import type { C4Store, Pins, Vec, ViewKind } from "./model.ts";
 
 /** The invisible element keeping the layers that are not on the canvas. */
 const findCarrier = (els: readonly El[]): El | undefined => els.find((e) => !e.isDeleted && storeData(e.customData));
@@ -96,7 +100,7 @@ export function guardLevels(view: ExcalidrawView, last: Guard | undefined): { gu
   const same = last && last.file === view.file?.path && last.layer === readStore(all.filter((e) => !e.isDeleted)).current;
   for (const [id, was] of same ? last.keep : []) {
     const now = byId.get(id);
-    // Gone from the canvas altogether is another layer put on it, not a delete.
+    // Not deleted, nothing to put back. Deleted since another layer was put on the canvas is not looked at: not `same`.
     if (!now?.isDeleted) continue;
     if (removedByPlugin.delete(id)) continue;
     tx.patch(id, { ...was, isDeleted: false, version: now.version }); // newer than the delete
@@ -281,10 +285,21 @@ export class LayerTx {
     this.dirty = true;
   }
 
+  /**
+   * Whether the element is the canvas's: drawn in the layer on it, or deleted from it. Not one of another layer, which
+   * is on the canvas deleted since its layer left it.
+   */
+  private onCanvas(id: string): boolean {
+    const e = this.tx.get(id);
+    return !!e && (!e.isDeleted || ![...this.hidden.values()].some((m) => m.has(id)));
+  }
+
   /** An element of any layer; deleted ones are gone. */
   get(id: string): El | undefined {
-    const e = this.tx.get(id);
-    if (e) return e.isDeleted ? undefined : e;
+    if (this.onCanvas(id)) {
+      const e = this.tx.get(id)!;
+      return e.isDeleted ? undefined : e;
+    }
     for (const m of this.hidden.values()) {
       const h = m.get(id);
       if (h) return h;
@@ -293,7 +308,7 @@ export class LayerTx {
   }
 
   patch(id: string, p: Partial<El>) {
-    if (this.tx.get(id)) return this.tx.patch(id, p);
+    if (this.onCanvas(id)) return this.tx.patch(id, p);
     for (const m of this.hidden.values()) {
       const e = m.get(id);
       if (!e) continue;
@@ -305,7 +320,7 @@ export class LayerTx {
 
   /** The parts drawing a box's shape, in the box's layer, back to front. */
   partsOf(boxId: string): El[] {
-    const layers = this.tx.get(boxId) ? [this.tx.live()] : [...this.hidden.values()].filter((m) => m.has(boxId)).map((m) => [...m.values()]);
+    const layers = this.onCanvas(boxId) ? [this.tx.live()] : [...this.hidden.values()].filter((m) => m.has(boxId)).map((m) => [...m.values()]);
     return layers.flat().filter((e) => !e.isDeleted && partOf(e.customData) === boxId);
   }
 
@@ -321,7 +336,7 @@ export class LayerTx {
 
   /** Adds an element next to another one, in that one's layer: right behind it (`after` 0) or right in front of it (1). */
   private addNextTo(el: El, id: string, after: 0 | 1) {
-    if (this.tx.get(id)) return after ? this.tx.addInFront(el, id) : this.tx.addBehind(el, id);
+    if (this.onCanvas(id)) return after ? this.tx.addInFront(el, id) : this.tx.addBehind(el, id);
     for (const [layer, m] of this.hidden) {
       if (!m.has(id)) continue;
       const entries = [...m.entries()];
@@ -334,7 +349,7 @@ export class LayerTx {
 
   /** Takes an element out of its layer. */
   remove(id: string) {
-    if (this.tx.get(id)) {
+    if (this.onCanvas(id)) {
       removedByPlugin.add(id);
       this.removed.push(id);
       return this.tx.delete(id);
@@ -425,16 +440,27 @@ export class LayerTx {
     this.mark();
     // What was taken off the layer leaves the canvas with it, and the guard starts over on the other layer.
     if (layer !== this.current) for (const id of this.removed) removedByPlugin.delete(id);
-    const leaving = this.elements(this.current).map(unglued);
-    const arriving = this.elements(layer);
+    // Each a version on: the layer leaving stays on the canvas deleted, at the version it is kept at, and the one
+    // arriving comes a version past that, so that it wins over its own deleted copies.
+    const leaving = this.elements(this.current).map(unglued).map((e) => ({ ...e, ...nextVersion(e) }));
+    const arriving = this.elements(layer).map((e) => ({ ...e, ...nextVersion(e) }));
     this.hidden.set(this.current, new Map(leaving.map((e) => [e.id, e])));
     this.hidden.delete(layer);
     this.store.current = layer;
     const carrier = this.carrierFor(ea, arriving);
     const layers = new Map<DiagramId, El[]>(Object.keys(this.store.views).map((l) => [l, l === layer ? arriving : this.elements(l)]));
     const ghosts = ghostsFor(new Scene(layers, this.store.views), layer, this.pins);
+    const shown = [...ghosts, ...arriving, carrier];
+    // What leaves the canvas stays on it deleted, not just left out: when the Obsidian plugin merges a copy of the
+    // drawing saved before into the scene, as on a sync, an element left out counts as new and comes back, drawn over
+    // the layer on the canvas, while a deleted one stays deleted.
+    const ids = new Set(shown.map((e) => e.id));
+    const left = new Map(leaving.map((e) => [e.id, e]));
+    const gone = this.api.getSceneElementsIncludingDeleted()
+      .filter((e) => !ids.has(e.id))
+      .map((e): El => (e.isDeleted ? e : { ...(left.get(e.id) ?? { ...e, ...nextVersion(e) }), isDeleted: true }));
     this.api.updateScene({
-      elements: [...ghosts, ...arriving, carrier],
+      elements: [...gone, ...shown],
       appState: selectionOf([...ghosts, ...arriving], selected),
       captureUpdate: "NEVER",
     });

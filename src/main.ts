@@ -4,7 +4,7 @@ import {
   dragCarry, isGroup, isRelationship, hasPinnedGhosts, pinGhosts, resetGhosts, noteMarks, ghostAt, itemAt, itemOf, moveBoundary, redrawResized, regroup, restoreBoundary, reverseRelationship, onlyC4Selected, refreshLooks, setDrawingTheme, themeOfDrawing, useDrawingColors, selectNext, selectedElements, selectedEnds,
   selectedItem, selectionShapes, updateElement, updateGroup, updateRelationship, zoomIn, zoomOut,
 } from "./actions";
-import { Guard, guardLevels, protectStore, refreshCanvas, selectionOf } from "./layertx";
+import { Guard, guardLevels, protectStore, readStore, refreshCanvas, selectionOf } from "./layertx";
 import { AppState, El, ExcalidrawAPI, ExcalidrawView, VIEW_TYPE_EXCALIDRAW, isExcalidrawView } from "./excalidraw";
 import {
   Box, C4Element, C4Group, C4Kind, C4Relationship, ContainerType, GROUP_LOOK_PARTS, KEY, KINDS, Look, boundaryData, canBeExternal, elementData, groupData, groupLookOf,
@@ -469,8 +469,10 @@ export default class ExcalidrawC4Plugin extends Plugin implements SettingsHost {
     // A relationship deleted here is deleted from the levels below too.
     if (deleted.length && deleteBelow(s.view, deleted)) new Notice("Deleted the relationship from the levels below too.");
     // What was in a group deleted since goes into the group it was in.
+    // Not those of a layer that left the canvas, which stay on it deleted.
     const all = s.api.getSceneElementsIncludingDeleted();
-    const gone = [...(s.groups ?? [])].filter((id) => all.find((e) => e.id === id)?.isDeleted);
+    const kept = new Set(Object.values(readStore(s.api.getSceneElements()).hidden).flat().map((e) => (e as El).id));
+    const gone = [...(s.groups ?? [])].filter((id) => !kept.has(id) && all.find((e) => e.id === id)?.isDeleted);
     if (gone.length) dissolveGroups(s.view, gone);
     s.groups = new Set(s.api.getSceneElements().filter((e) => !e.isDeleted && groupData(e.customData)).map((e) => e.id));
     if (restored.length) {
